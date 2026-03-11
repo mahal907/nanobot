@@ -1,4 +1,4 @@
-"""Skills loader for agent capabilities."""
+"""技能加载器：发现、读取并汇总 SKILL.md 能力说明。"""
 
 import json
 import os
@@ -19,8 +19,11 @@ class SkillsLoader:
     """
 
     def __init__(self, workspace: Path, builtin_skills_dir: Path | None = None):
+        # workspace: 当前项目目录
         self.workspace = workspace
+        # workspace_skills: 用户项目内技能目录（优先级高于内置技能）
         self.workspace_skills = workspace / "skills"
+        # builtin_skills: 程序内置技能目录
         self.builtin_skills = builtin_skills_dir or BUILTIN_SKILLS_DIR
 
     def list_skills(self, filter_unavailable: bool = True) -> list[dict[str, str]]:
@@ -33,6 +36,7 @@ class SkillsLoader:
         Returns:
             List of skill info dicts with 'name', 'path', 'source'.
         """
+        # skills: 聚合后的技能列表，每项含 name/path/source
         skills = []
 
         # Workspace skills (highest priority)
@@ -52,6 +56,7 @@ class SkillsLoader:
                         skills.append({"name": skill_dir.name, "path": str(skill_file), "source": "builtin"})
 
         # Filter by requirements
+        # filter_unavailable=True 时，仅返回依赖满足（命令/环境变量齐备）的技能
         if filter_unavailable:
             return [s for s in skills if self._check_requirements(self._get_skill_meta(s["name"]))]
         return skills
@@ -66,7 +71,7 @@ class SkillsLoader:
         Returns:
             Skill content or None if not found.
         """
-        # Check workspace first
+        # 先查项目技能，再查内置技能：便于用户覆盖同名内置实现
         workspace_skill = self.workspace_skills / name / "SKILL.md"
         if workspace_skill.exists():
             return workspace_skill.read_text(encoding="utf-8")
@@ -89,6 +94,7 @@ class SkillsLoader:
         Returns:
             Formatted skills content.
         """
+        # parts: 每个技能以 "### Skill: <name>" 包裹，便于模型区分
         parts = []
         for name in skill_names:
             content = self.load_skill(name)
@@ -108,6 +114,7 @@ class SkillsLoader:
         Returns:
             XML-formatted skills summary.
         """
+        # all_skills: 汇总展示时不过滤，方便模型看到“可安装但暂不可用”的技能
         all_skills = self.list_skills(filter_unavailable=False)
         if not all_skills:
             return ""
@@ -115,6 +122,7 @@ class SkillsLoader:
         def escape_xml(s: str) -> str:
             return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+        # lines: 产出 XML 片段，供 system prompt 渐进式技能发现
         lines = ["<skills>"]
         for s in all_skills:
             name = escape_xml(s["name"])
@@ -140,7 +148,7 @@ class SkillsLoader:
         return "\n".join(lines)
 
     def _get_missing_requirements(self, skill_meta: dict) -> str:
-        """Get a description of missing requirements."""
+        """生成缺失依赖描述（CLI/ENV）。"""
         missing = []
         requires = skill_meta.get("requires", {})
         for b in requires.get("bins", []):
@@ -152,14 +160,14 @@ class SkillsLoader:
         return ", ".join(missing)
 
     def _get_skill_description(self, name: str) -> str:
-        """Get the description of a skill from its frontmatter."""
+        """从 frontmatter 读取技能描述，缺失时退化为技能名。"""
         meta = self.get_skill_metadata(name)
         if meta and meta.get("description"):
             return meta["description"]
         return name  # Fallback to skill name
 
     def _strip_frontmatter(self, content: str) -> str:
-        """Remove YAML frontmatter from markdown content."""
+        """去除 markdown 顶部 YAML frontmatter，保留正文。"""
         if content.startswith("---"):
             match = re.match(r"^---\n.*?\n---\n", content, re.DOTALL)
             if match:
@@ -167,7 +175,7 @@ class SkillsLoader:
         return content
 
     def _parse_nanobot_metadata(self, raw: str) -> dict:
-        """Parse skill metadata JSON from frontmatter (supports nanobot and openclaw keys)."""
+        """解析 frontmatter 中 metadata JSON（兼容 nanobot/openclaw 键）。"""
         try:
             data = json.loads(raw)
             return data.get("nanobot", data.get("openclaw", {})) if isinstance(data, dict) else {}
@@ -175,7 +183,7 @@ class SkillsLoader:
             return {}
 
     def _check_requirements(self, skill_meta: dict) -> bool:
-        """Check if skill requirements are met (bins, env vars)."""
+        """检查技能依赖是否满足（可执行命令与环境变量）。"""
         requires = skill_meta.get("requires", {})
         for b in requires.get("bins", []):
             if not shutil.which(b):
@@ -186,12 +194,12 @@ class SkillsLoader:
         return True
 
     def _get_skill_meta(self, name: str) -> dict:
-        """Get nanobot metadata for a skill (cached in frontmatter)."""
+        """读取并解析技能 nanobot 元数据。"""
         meta = self.get_skill_metadata(name) or {}
         return self._parse_nanobot_metadata(meta.get("metadata", ""))
 
     def get_always_skills(self) -> list[str]:
-        """Get skills marked as always=true that meet requirements."""
+        """返回 always=true 且依赖满足的技能名列表。"""
         result = []
         for s in self.list_skills(filter_unavailable=True):
             meta = self.get_skill_metadata(s["name"]) or {}
@@ -217,7 +225,7 @@ class SkillsLoader:
         if content.startswith("---"):
             match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
             if match:
-                # Simple YAML parsing
+                # 简易 YAML 解析：按 `key: value` 一行一项处理
                 metadata = {}
                 for line in match.group(1).split("\n"):
                     if ":" in line:

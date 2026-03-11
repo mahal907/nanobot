@@ -1,4 +1,4 @@
-"""Subagent manager for background task execution."""
+"""子代理管理器：在后台异步执行任务，并把结果回传主代理。"""
 
 import asyncio
 import json
@@ -19,7 +19,7 @@ from nanobot.providers.base import LLMProvider
 
 
 class SubagentManager:
-    """Manages background subagent execution."""
+    """管理后台 subagent 的创建、生命周期与结果通知。"""
 
     def __init__(
         self,
@@ -35,6 +35,7 @@ class SubagentManager:
         restrict_to_workspace: bool = False,
     ):
         from nanobot.config.schema import ExecToolConfig
+        # provider/workspace/bus: 子代理运行的模型、工作目录与消息总线
         self.provider = provider
         self.workspace = workspace
         self.bus = bus
@@ -45,7 +46,9 @@ class SubagentManager:
         self.brave_api_key = brave_api_key
         self.exec_config = exec_config or ExecToolConfig()
         self.restrict_to_workspace = restrict_to_workspace
+        # _running_tasks: task_id -> asyncio.Task，记录正在运行的后台任务
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
+        # _session_tasks: session_key -> {task_id,...}，用于 /stop 按会话取消
         self._session_tasks: dict[str, set[str]] = {}  # session_key -> {task_id, ...}
 
     async def spawn(
@@ -56,8 +59,10 @@ class SubagentManager:
         origin_chat_id: str = "direct",
         session_key: str | None = None,
     ) -> str:
-        """Spawn a subagent to execute a task in the background."""
+        """启动一个后台子代理执行任务，并立即返回任务受理信息。"""
+        # task_id: 简短可读的任务 ID（用于日志和取消）
         task_id = str(uuid.uuid4())[:8]
+        # display_label: 用户可见标签，默认截取任务文本前缀
         display_label = label or task[:30] + ("..." if len(task) > 30 else "")
         origin = {"channel": origin_channel, "chat_id": origin_chat_id}
 
@@ -87,11 +92,11 @@ class SubagentManager:
         label: str,
         origin: dict[str, str],
     ) -> None:
-        """Execute the subagent task and announce the result."""
+        """执行子代理主循环，并把最终结果注入主代理。"""
         logger.info("Subagent [{}] starting task: {}", task_id, label)
 
         try:
-            # Build subagent tools (no message tool, no spawn tool)
+            # 子代理工具集：允许读写/命令/Web；不开放 message/spawn，避免递归扩散
             tools = ToolRegistry()
             allowed_dir = self.workspace if self.restrict_to_workspace else None
             tools.register(ReadFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
@@ -113,9 +118,10 @@ class SubagentManager:
                 {"role": "user", "content": task},
             ]
 
-            # Run agent loop (limited iterations)
+            # 有上限的迭代循环，避免子代理无限 tool-call
             max_iterations = 15
             iteration = 0
+            # final_result: 子代理最终给主代理的文本结果
             final_result: str | None = None
 
             while iteration < max_iterations:
@@ -131,7 +137,7 @@ class SubagentManager:
                 )
 
                 if response.has_tool_calls:
-                    # Add assistant message with tool calls
+                    # 把 assistant 工具调用写回上下文，保持对话状态完整
                     tool_call_dicts = [
                         {
                             "id": tc.id,
@@ -149,7 +155,7 @@ class SubagentManager:
                         "tool_calls": tool_call_dicts,
                     })
 
-                    # Execute tools
+                    # 顺序执行每个工具调用，并把 tool 结果追加到 messages
                     for tool_call in response.tool_calls:
                         args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                         logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
@@ -184,7 +190,7 @@ class SubagentManager:
         origin: dict[str, str],
         status: str,
     ) -> None:
-        """Announce the subagent result to the main agent via the message bus."""
+        """通过消息总线把子代理结果回传给主代理。"""
         status_text = "completed successfully" if status == "ok" else "failed"
 
         announce_content = f"""[Subagent '{label}' {status_text}]
@@ -196,7 +202,7 @@ Result:
 
 Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not mention technical details like "subagent" or task IDs."""
 
-        # Inject as system message to trigger main agent
+        # 以 system 渠道注入，触发主代理处理并面向用户总结
         msg = InboundMessage(
             channel="system",
             sender_id="subagent",
@@ -208,7 +214,7 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
         logger.debug("Subagent [{}] announced result to {}:{}", task_id, origin['channel'], origin['chat_id'])
     
     def _build_subagent_prompt(self) -> str:
-        """Build a focused system prompt for the subagent."""
+        """构建子代理专用 system prompt（聚焦任务、弱化闲聊）。"""
         from nanobot.agent.context import ContextBuilder
         from nanobot.agent.skills import SkillsLoader
 
@@ -223,6 +229,7 @@ Stay focused on the assigned task. Your final response will be reported back to 
 ## Workspace
 {self.workspace}"""]
 
+        # skills_summary: 仅提供技能目录，按需再读具体 SKILL.md
         skills_summary = SkillsLoader(self.workspace).build_skills_summary()
         if skills_summary:
             parts.append(f"## Skills\n\nRead SKILL.md with read_file to use a skill.\n\n{skills_summary}")
@@ -230,7 +237,7 @@ Stay focused on the assigned task. Your final response will be reported back to 
         return "\n\n".join(parts)
     
     async def cancel_by_session(self, session_key: str) -> int:
-        """Cancel all subagents for the given session. Returns count cancelled."""
+        """按会话取消所有子代理任务，返回取消数量。"""
         tasks = [self._running_tasks[tid] for tid in self._session_tasks.get(session_key, [])
                  if tid in self._running_tasks and not self._running_tasks[tid].done()]
         for t in tasks:
@@ -240,5 +247,5 @@ Stay focused on the assigned task. Your final response will be reported back to 
         return len(tasks)
 
     def get_running_count(self) -> int:
-        """Return the number of currently running subagents."""
+        """返回当前运行中的子代理数量。"""
         return len(self._running_tasks)

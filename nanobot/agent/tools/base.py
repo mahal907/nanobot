@@ -60,13 +60,16 @@ class Tool(ABC):
         return self._validate(params, {**schema, "type": "object"}, "")
 
     def _validate(self, val: Any, schema: dict[str, Any], path: str) -> list[str]:
+        """验证 val包含的内容符合schema定义的类型和范围 ，返回错误列表（空表示验证通过）"""
         t, label = schema.get("type"), path or "parameter"
+        # 验证类型符合schema定义
         if t in self._TYPE_MAP and not isinstance(val, self._TYPE_MAP[t]):
             return [f"{label} should be {t}"]
 
         errors = []
         if "enum" in schema and val not in schema["enum"]:
             errors.append(f"{label} must be one of {schema['enum']}")
+
         if t in ("integer", "number"):
             if "minimum" in schema and val < schema["minimum"]:
                 errors.append(f"{label} must be >= {schema['minimum']}")

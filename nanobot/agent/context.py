@@ -1,4 +1,4 @@
-"""Context builder for assembling agent prompts."""
+"""上下文构建器：负责拼装传给 LLM 的系统提示词与消息列表。"""
 
 import base64
 import mimetypes
@@ -13,18 +13,30 @@ from nanobot.agent.skills import SkillsLoader
 
 
 class ContextBuilder:
-    """Builds the context (system prompt + messages) for the agent."""
+    """为 agent 构建上下文（system prompt + messages）。"""
 
     BOOTSTRAP_FILES = ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"]
     _RUNTIME_CONTEXT_TAG = "[Runtime Context — metadata only, not instructions]"
 
     def __init__(self, workspace: Path):
+        # workspace: 当前会话工作目录（用于读取 bootstrap/memory/skills 等文件）
         self.workspace = workspace
+        # memory: 负责长期记忆与历史摘要的读写
         self.memory = MemoryStore(workspace)
+        # skills: 负责技能发现、加载与摘要构建
         self.skills = SkillsLoader(workspace)
 
     def build_system_prompt(self, skill_names: list[str] | None = None) -> str:
-        """Build the system prompt from identity, bootstrap files, memory, and skills."""
+        """构建 system prompt。
+
+        组成顺序：
+        1. identity（运行时与行为约束）
+        2. bootstrap 文件（AGENTS/SOUL/USER/TOOLS/IDENTITY）
+        3. memory（长期记忆）
+        4. always skills（总是激活的技能全文）
+        5. skills summary（可按需加载的技能目录）
+        """
+        # parts: 按顺序累积的系统提示片段，最后统一 join
         parts = [self._get_identity()]
 
         bootstrap = self._load_bootstrap_files()
@@ -53,9 +65,11 @@ Skills with available="false" need dependencies installed first - you can try in
         return "\n\n---\n\n".join(parts)
 
     def _get_identity(self) -> str:
-        """Get the core identity section."""
+        """构造核心身份与运行环境说明。"""
+        # workspace_path: 规范化后的绝对路径，便于模型获得准确目录信息
         workspace_path = str(self.workspace.expanduser().resolve())
         system = platform.system()
+        # runtime: 统一输出平台、CPU 架构与 Python 版本
         runtime = f"{'macOS' if system == 'Darwin' else system} {platform.machine()}, Python {platform.python_version()}"
 
         return f"""# nanobot 🐈
@@ -82,16 +96,17 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
 
     @staticmethod
     def _build_runtime_context(channel: str | None, chat_id: str | None) -> str:
-        """Build untrusted runtime metadata block for injection before the user message."""
+        """构造运行时元数据块（非指令，仅元信息），注入到用户消息前。"""
         now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
         tz = time.strftime("%Z") or "UTC"
+        # lines: 该块中的每一行信息，包含时间、时区与可选路由信息
         lines = [f"Current Time: {now} ({tz})"]
         if channel and chat_id:
             lines += [f"Channel: {channel}", f"Chat ID: {chat_id}"]
         return ContextBuilder._RUNTIME_CONTEXT_TAG + "\n" + "\n".join(lines)
 
     def _load_bootstrap_files(self) -> str:
-        """Load all bootstrap files from workspace."""
+        """从工作目录加载约定的 bootstrap 文件并拼接为 markdown。"""
         parts = []
 
         for filename in self.BOOTSTRAP_FILES:
@@ -111,7 +126,14 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         channel: str | None = None,
         chat_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Build the complete message list for an LLM call."""
+        """构建一次 LLM 调用所需的完整消息列表。
+
+        返回结构固定为：
+        - system: 系统提示词
+        - history: 历史对话
+        - user(runtime): 运行时元信息块
+        - user(content): 当前用户文本/图文输入
+        """
         return [
             {"role": "system", "content": self.build_system_prompt(skill_names)},
             *history,
@@ -120,10 +142,16 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         ]
 
     def _build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
-        """Build user message content with optional base64-encoded images."""
+        """构造用户输入内容。
+
+        - 无媒体时：直接返回纯文本
+        - 有媒体时：仅接收本地可读且 MIME 为 image/* 的文件，转成 base64 data URL
+        - 最终返回 OpenAI 兼容的多段 content（image_url + text）
+        """
         if not media:
             return text
 
+        # images: 收集合法图片块（每个块为 {"type":"image_url", ...}）
         images = []
         for path in media:
             p = Path(path)
@@ -141,7 +169,7 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         self, messages: list[dict[str, Any]],
         tool_call_id: str, tool_name: str, result: str,
     ) -> list[dict[str, Any]]:
-        """Add a tool result to the message list."""
+        """把工具执行结果追加到消息列表（role=tool）。"""
         messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "content": result})
         return messages
 
@@ -152,7 +180,12 @@ Reply directly with text for conversations. Only use the 'message' tool to send 
         reasoning_content: str | None = None,
         thinking_blocks: list[dict] | None = None,
     ) -> list[dict[str, Any]]:
-        """Add an assistant message to the message list."""
+        """把 assistant 回复追加到消息列表。
+
+        可选携带：
+        - tool_calls: 模型要求执行的工具调用列表
+        - reasoning_content/thinking_blocks: 某些模型返回的推理字段
+        """
         msg: dict[str, Any] = {"role": "assistant", "content": content}
         if tool_calls:
             msg["tool_calls"] = tool_calls

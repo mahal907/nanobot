@@ -1,4 +1,4 @@
-"""Agent loop: the core processing engine."""
+"""Agent 主循环：系统核心编排器。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import re
 import weakref
 from contextlib import AsyncExitStack
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -66,14 +67,18 @@ class AgentLoop:
         channels_config: ChannelsConfig | None = None,
     ):
         from nanobot.config.schema import ExecToolConfig
+        # bus: 收发消息总线（inbound/outbound）
         self.bus = bus
         self.channels_config = channels_config
+        # provider: 实际 LLM 提供方（OpenAI/兼容实现等）
         self.provider = provider
         self.workspace = workspace
+        # model: 未指定时使用 provider 默认模型
         self.model = model or provider.get_default_model()
         self.max_iterations = max_iterations
         self.temperature = temperature
         self.max_tokens = max_tokens
+        # memory_window: 会话历史窗口大小；也用于触发归档阈值
         self.memory_window = memory_window
         self.reasoning_effort = reasoning_effort
         self.brave_api_key = brave_api_key
@@ -81,9 +86,13 @@ class AgentLoop:
         self.cron_service = cron_service
         self.restrict_to_workspace = restrict_to_workspace
 
+        # context: 构造 LLM 输入上下文
         self.context = ContextBuilder(workspace)
+        # sessions: 会话存取与持久化
         self.sessions = session_manager or SessionManager(workspace)
+        # tools: 主代理可调用工具注册表
         self.tools = ToolRegistry()
+        # subagents: 后台子代理管理器（spawn/cancel）
         self.subagents = SubagentManager(
             provider=provider,
             workspace=workspace,
@@ -98,19 +107,26 @@ class AgentLoop:
         )
 
         self._running = False
+        # MCP 连接状态：惰性连接、失败可重试
         self._mcp_servers = mcp_servers or {}
         self._mcp_stack: AsyncExitStack | None = None
         self._mcp_connected = False
         self._mcp_connecting = False
+        # 正在做“记忆归档”的会话，避免重复触发
         self._consolidating: set[str] = set()  # Session keys with consolidation in progress
+        # 强引用保存后台归档任务，防止任务被 GC
         self._consolidation_tasks: set[asyncio.Task] = set()  # Strong refs to in-flight tasks
+        # 每会话一把锁，保证归档串行执行
         self._consolidation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # 当前活跃处理任务：session_key -> tasks
         self._active_tasks: dict[str, list[asyncio.Task]] = {}  # session_key -> tasks
+        # 全局处理锁：确保同一时刻只处理一个 message
         self._processing_lock = asyncio.Lock()
         self._register_default_tools()
 
     def _register_default_tools(self) -> None:
-        """Register the default set of tools."""
+        """注册主代理默认工具集合。"""
+        # restrict_to_workspace=True 时限制读写与执行路径
         allowed_dir = self.workspace if self.restrict_to_workspace else None
         for cls in (ReadFileTool, WriteFileTool, EditFileTool, ListDirTool):
             self.tools.register(cls(workspace=self.workspace, allowed_dir=allowed_dir))
@@ -128,7 +144,7 @@ class AgentLoop:
             self.tools.register(CronTool(self.cron_service))
 
     async def _connect_mcp(self) -> None:
-        """Connect to configured MCP servers (one-time, lazy)."""
+        """连接配置的 MCP 服务器（惰性一次性连接，失败可重试）。"""
         if self._mcp_connected or self._mcp_connecting or not self._mcp_servers:
             return
         self._mcp_connecting = True
@@ -150,22 +166,24 @@ class AgentLoop:
             self._mcp_connecting = False
 
     def _set_tool_context(self, channel: str, chat_id: str, message_id: str | None = None) -> None:
-        """Update context for all tools that need routing info."""
+        """给需要路由信息的工具注入上下文（channel/chat_id/message_id）。"""
         for name in ("message", "spawn", "cron"):
             if tool := self.tools.get(name):
-                if hasattr(tool, "set_context"):
-                    tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
+                setter = getattr(tool, "set_context", None)
+                if callable(setter):
+                    setter(channel, chat_id, *([message_id] if name == "message" else []))
+                # if hasattr(tool, "set_context"):
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
-        """Remove <think>…</think> blocks that some models embed in content."""
+        """移除模型可能输出的 `<think>...</think>` 思维块。"""
         if not text:
             return None
         return re.sub(r"<think>[\s\S]*?</think>", "", text).strip() or None
 
     @staticmethod
     def _tool_hint(tool_calls: list) -> str:
-        """Format tool calls as concise hint, e.g. 'web_search("query")'."""
+        """把工具调用格式化成简短提示（用于前端进度播报）。"""
         def _fmt(tc):
             args = (tc.arguments[0] if isinstance(tc.arguments, list) else tc.arguments) or {}
             val = next(iter(args.values()), None) if isinstance(args, dict) else None
@@ -174,20 +192,134 @@ class AgentLoop:
             return f'{tc.name}("{val[:40]}…")' if len(val) > 40 else f'{tc.name}("{val}")'
         return ", ".join(_fmt(tc) for tc in tool_calls)
 
+    @staticmethod
+    def _stringify_context_content(content: Any) -> str:
+        """将任意消息内容转成文本（用于 debug 文件落盘）。"""
+        if isinstance(content, str):
+            return content
+        try:
+            return json.dumps(content, ensure_ascii=False, indent=2)
+        except Exception:
+            return str(content)
+
+    def _context_debug_files(self) -> dict[str, Path]:
+        """返回单轮调试文件路径集合。"""
+        return {
+            "system": self.workspace / "context_system.txt",
+            "history": self.workspace / "context_history.json",
+            "runtime": self.workspace / "context_runtime.txt",
+            "user": self.workspace / "context_user.txt",
+            "llm": self.workspace / "context_llm_responses.json",
+        }
+
+    def _reset_context_debug_files(self) -> None:
+        """每轮开始时清空上下文调试文件。"""
+        files = self._context_debug_files()
+        for path in files.values():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("", encoding="utf-8")
+            except Exception as e:
+                logger.warning("Failed to reset debug file {}: {}", path, e)
+
+    def _append_context_parts(
+        self,
+        messages: list[dict[str, Any]],
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+    ) -> None:
+        """将一次迭代的 4 个上下文片段追加写入调试文件。
+
+        4 个片段分别是 system/history/runtime/user。
+        """
+        if not messages:
+            return
+
+        # system_content: system 提示词正文
+        system_content = self._stringify_context_content(messages[0].get("content", ""))
+        # history: 去掉 system、runtime、current user，仅保留历史消息段
+        history = messages[1:-2] if len(messages) >= 3 else []
+        runtime_content = self._stringify_context_content(messages[-2].get("content", "")) if len(messages) >= 2 else ""
+        user_content = self._stringify_context_content(messages[-1].get("content", "")) if messages else ""
+        debug_files = self._context_debug_files()
+        separator = (
+            f"\n\n========== TURN {turn_id} | SESSION {session_key} | ITERATION {iteration} ==========\n"
+        )
+
+        try:
+            with open(debug_files["system"], "a", encoding="utf-8") as f:
+                f.write(separator + system_content + "\n")
+            with open(debug_files["history"], "a", encoding="utf-8") as f:
+                f.write(separator + json.dumps(history, ensure_ascii=False, indent=2) + "\n")
+            with open(debug_files["runtime"], "a", encoding="utf-8") as f:
+                f.write(separator + runtime_content + "\n")
+            with open(debug_files["user"], "a", encoding="utf-8") as f:
+                f.write(separator + user_content + "\n")
+        except Exception as e:
+            logger.warning("Failed to write context debug files: {}", e)
+
+    def _append_llm_response(
+        self,
+        response: Any,
+        session_key: str,
+        turn_id: str,
+        iteration: int,
+    ) -> None:
+        """把一次 LLM 返回结果写入调试文件。"""
+        debug_files = self._context_debug_files()
+        separator = (
+            f"\n\n========== TURN {turn_id} | SESSION {session_key} | ITERATION {iteration} ==========\n"
+        )
+        # payload: 结构化记录 finish_reason/content/tool_calls/usage 等关键字段
+        payload = {
+            "finish_reason": getattr(response, "finish_reason", None),
+            "content": getattr(response, "content", None),
+            "tool_calls": [
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                for tc in getattr(response, "tool_calls", []) or []
+            ],
+            "reasoning_content": getattr(response, "reasoning_content", None),
+            "thinking_blocks": getattr(response, "thinking_blocks", None),
+            "usage": getattr(response, "usage", {}),
+        }
+        try:
+            with open(debug_files["llm"], "a", encoding="utf-8") as f:
+                f.write(separator + json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        except Exception as e:
+            logger.warning("Failed to write LLM response debug file: {}", e)
+
     async def _run_agent_loop(
         self,
         initial_messages: list[dict],
         on_progress: Callable[..., Awaitable[None]] | None = None,
+        session_key: str = "",
+        turn_id: str = "",
     ) -> tuple[str | None, list[str], list[dict]]:
-        """Run the agent iteration loop. Returns (final_content, tools_used, messages)."""
+        """执行“模型回复 -> 工具调用 -> 再次提问”的迭代主循环。
+
+        返回值：
+        - final_content: 最终输出文本（无则为 None）
+        - tools_used: 本轮使用过的工具名列表
+        - messages: 完整消息轨迹（含工具回执）
+        """
+        # messages: 当前迭代上下文，随着 assistant/tool 消息持续增长
         messages = initial_messages
         iteration = 0
         final_content = None
+        # tools_used: 记录本轮所有工具调用，便于后续存档/分析
         tools_used: list[str] = []
 
         while iteration < self.max_iterations:
             iteration += 1
+            self._append_context_parts(
+                messages=messages,
+                session_key=session_key or "unknown",
+                turn_id=turn_id or "unknown",
+                iteration=iteration,
+            )
 
+            # 调用模型：携带当前消息 + 全量工具定义
             response = await self.provider.chat(
                 messages=messages,
                 tools=self.tools.get_definitions(),
@@ -196,9 +328,16 @@ class AgentLoop:
                 max_tokens=self.max_tokens,
                 reasoning_effort=self.reasoning_effort,
             )
+            self._append_llm_response(
+                response=response,
+                session_key=session_key or "unknown",
+                turn_id=turn_id or "unknown",
+                iteration=iteration,
+            )
 
             if response.has_tool_calls:
                 if on_progress:
+                    # clean: 去掉 think 块后的可展示文本
                     clean = self._strip_think(response.content)
                     if clean:
                         await on_progress(clean)
@@ -225,6 +364,7 @@ class AgentLoop:
                     tools_used.append(tool_call.name)
                     args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                     logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                    # 真正执行工具，并把结果作为 role=tool 继续喂回模型
                     result = await self.tools.execute(tool_call.name, tool_call.arguments)
                     messages = self.context.add_tool_result(
                         messages, tool_call.id, tool_call.name, result
@@ -254,7 +394,7 @@ class AgentLoop:
         return final_content, tools_used, messages
 
     async def run(self) -> None:
-        """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
+        """启动主循环，不断消费入站消息并分发任务。"""
         self._running = True
         await self._connect_mcp()
         logger.info("Agent loop started")
@@ -265,6 +405,7 @@ class AgentLoop:
             except asyncio.TimeoutError:
                 continue
 
+            # /stop 不走普通流程，直接触发取消
             if msg.content.strip().lower() == "/stop":
                 await self._handle_stop(msg)
             else:
@@ -273,7 +414,7 @@ class AgentLoop:
                 task.add_done_callback(lambda t, k=msg.session_key: self._active_tasks.get(k, []) and self._active_tasks[k].remove(t) if t in self._active_tasks.get(k, []) else None)
 
     async def _handle_stop(self, msg: InboundMessage) -> None:
-        """Cancel all active tasks and subagents for the session."""
+        """停止指定会话的所有前台任务与子代理。"""
         tasks = self._active_tasks.pop(msg.session_key, [])
         cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
         for t in tasks:
@@ -289,7 +430,7 @@ class AgentLoop:
         ))
 
     async def _dispatch(self, msg: InboundMessage) -> None:
-        """Process a message under the global lock."""
+        """在全局锁下处理一条消息，保证流程串行。"""
         async with self._processing_lock:
             try:
                 response = await self._process_message(msg)
@@ -311,7 +452,7 @@ class AgentLoop:
                 ))
 
     async def close_mcp(self) -> None:
-        """Close MCP connections."""
+        """关闭 MCP 连接栈。"""
         if self._mcp_stack:
             try:
                 await self._mcp_stack.aclose()
@@ -320,7 +461,7 @@ class AgentLoop:
             self._mcp_stack = None
 
     def stop(self) -> None:
-        """Stop the agent loop."""
+        """请求停止主循环（由 run() 下一轮检测退出）。"""
         self._running = False
         logger.info("Agent loop stopping")
 
@@ -330,12 +471,13 @@ class AgentLoop:
         session_key: str | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
-        """Process a single inbound message and return the response."""
+        """处理单条入站消息并返回对用户的出站回复。"""
         # System messages: parse origin from chat_id ("channel:chat_id")
         if msg.channel == "system":
             channel, chat_id = (msg.chat_id.split(":", 1) if ":" in msg.chat_id
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
+            # key: 会话唯一键，格式 channel:chat_id
             key = f"{channel}:{chat_id}"
             session = self.sessions.get_or_create(key)
             self._set_tool_context(channel, chat_id, msg.metadata.get("message_id"))
@@ -344,7 +486,11 @@ class AgentLoop:
                 history=history,
                 current_message=msg.content, channel=channel, chat_id=chat_id,
             )
-            final_content, _, all_msgs = await self._run_agent_loop(messages)
+            turn_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            self._reset_context_debug_files()
+            final_content, _, all_msgs = await self._run_agent_loop(
+                messages, session_key=key, turn_id=turn_id
+            )
             self._save_turn(session, all_msgs, 1 + len(history))
             self.sessions.save(session)
             return OutboundMessage(channel=channel, chat_id=chat_id,
@@ -356,7 +502,7 @@ class AgentLoop:
         key = session_key or msg.session_key
         session = self.sessions.get_or_create(key)
 
-        # Slash commands
+        # Slash commands：会话级命令
         cmd = msg.content.strip().lower()
         if cmd == "/new":
             lock = self._consolidation_locks.setdefault(session.key, asyncio.Lock())
@@ -390,12 +536,14 @@ class AgentLoop:
             return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
                                   content="🐈 nanobot commands:\n/new — Start a new conversation\n/stop — Stop the current task\n/help — Show available commands")
 
+        # unconsolidated: 尚未归档的消息数量
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and session.key not in self._consolidating):
             self._consolidating.add(session.key)
             lock = self._consolidation_locks.setdefault(session.key, asyncio.Lock())
 
             async def _consolidate_and_unlock():
+                # 后台归档任务：串行归档并在结束后解除状态标记
                 try:
                     async with lock:
                         await self._consolidate_memory(session)
@@ -420,8 +568,11 @@ class AgentLoop:
             media=msg.media if msg.media else None,
             channel=msg.channel, chat_id=msg.chat_id,
         )
+        turn_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        self._reset_context_debug_files()
 
         async def _bus_progress(content: str, *, tool_hint: bool = False) -> None:
+            # 进度消息：通过 metadata 标记，前端可识别为中间态
             meta = dict(msg.metadata or {})
             meta["_progress"] = True
             meta["_tool_hint"] = tool_hint
@@ -431,6 +582,7 @@ class AgentLoop:
 
         final_content, _, all_msgs = await self._run_agent_loop(
             initial_messages, on_progress=on_progress or _bus_progress,
+            session_key=key, turn_id=turn_id,
         )
 
         if final_content is None:
@@ -450,7 +602,13 @@ class AgentLoop:
         )
 
     def _save_turn(self, session: Session, messages: list[dict], skip: int) -> None:
-        """Save new-turn messages into session, truncating large tool results."""
+        """保存本轮新增消息到会话。
+
+        关键策略：
+        - 跳过空 assistant 消息（避免污染上下文）
+        - 截断超长 tool 输出（控制历史体积）
+        - 过滤 runtime 注入块与 data:image 二进制内容
+        """
         from datetime import datetime
         for m in messages[skip:]:
             entry = dict(m)
@@ -474,7 +632,7 @@ class AgentLoop:
         session.updated_at = datetime.now()
 
     async def _consolidate_memory(self, session, archive_all: bool = False) -> bool:
-        """Delegate to MemoryStore.consolidate(). Returns True on success."""
+        """委托 MemoryStore 执行记忆归档，返回是否成功。"""
         return await MemoryStore(self.workspace).consolidate(
             session, self.provider, self.model,
             archive_all=archive_all, memory_window=self.memory_window,
@@ -488,7 +646,7 @@ class AgentLoop:
         chat_id: str = "direct",
         on_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
-        """Process a message directly (for CLI or cron usage)."""
+        """直接处理输入文本（CLI/cron 场景），返回最终文本结果。"""
         await self._connect_mcp()
         msg = InboundMessage(channel=channel, sender_id="user", chat_id=chat_id, content=content)
         response = await self._process_message(msg, session_key=session_key, on_progress=on_progress)

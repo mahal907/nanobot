@@ -1,4 +1,4 @@
-"""Memory system for persistent agent memory."""
+"""持久化记忆系统：维护长期记忆与可检索历史。"""
 
 from __future__ import annotations
 
@@ -43,26 +43,37 @@ _SAVE_MEMORY_TOOL = [
 
 
 class MemoryStore:
-    """Two-layer memory: MEMORY.md (long-term facts) + HISTORY.md (grep-searchable log)."""
+    """双层记忆结构。
+
+    - MEMORY.md: 长期事实，倾向“当前状态”
+    - HISTORY.md: 事件日志，倾向“时间线记录”，便于 grep 检索
+    """
 
     def __init__(self, workspace: Path):
+        # memory_dir: 记忆目录，初始化时确保存在
         self.memory_dir = ensure_dir(workspace / "memory")
+        # memory_file: 长期记忆文件
         self.memory_file = self.memory_dir / "MEMORY.md"
+        # history_file: 历史摘要日志文件
         self.history_file = self.memory_dir / "HISTORY.md"
 
     def read_long_term(self) -> str:
+        """读取长期记忆全文，不存在返回空串。"""
         if self.memory_file.exists():
             return self.memory_file.read_text(encoding="utf-8")
         return ""
 
     def write_long_term(self, content: str) -> None:
+        """覆盖写入长期记忆。"""
         self.memory_file.write_text(content, encoding="utf-8")
 
     def append_history(self, entry: str) -> None:
+        """追加一条历史摘要（自动补空行分隔）。"""
         with open(self.history_file, "a", encoding="utf-8") as f:
             f.write(entry.rstrip() + "\n\n")
 
     def get_memory_context(self) -> str:
+        """为 system prompt 生成 memory 片段。"""
         long_term = self.read_long_term()
         return f"## Long-term Memory\n{long_term}" if long_term else ""
 
@@ -79,6 +90,8 @@ class MemoryStore:
 
         Returns True on success (including no-op), False on failure.
         """
+        # old_messages: 本次需要归档/压缩的历史消息
+        # keep_count: 保留在 session 中不做压缩的尾部消息数量
         if archive_all:
             old_messages = session.messages
             keep_count = 0
@@ -94,6 +107,7 @@ class MemoryStore:
                 return True
             logger.info("Memory consolidation: {} to consolidate, {} keep", len(old_messages), keep_count)
 
+        # lines: 将消息转换为紧凑文本供“记忆整理模型”处理
         lines = []
         for m in old_messages:
             if not m.get("content"):
@@ -101,6 +115,7 @@ class MemoryStore:
             tools = f" [tools: {', '.join(m['tools_used'])}]" if m.get("tools_used") else ""
             lines.append(f"[{m.get('timestamp', '?')[:16]}] {m['role'].upper()}{tools}: {m['content']}")
 
+        # current_memory: 压缩前已有的长期记忆，用于“增量更新”
         current_memory = self.read_long_term()
         prompt = f"""Process this conversation and call the save_memory tool with your consolidation.
 
@@ -120,6 +135,7 @@ class MemoryStore:
                 model=model,
             )
 
+            # 约定：模型必须调用 save_memory 工具返回结构化结果
             if not response.has_tool_calls:
                 logger.warning("Memory consolidation: LLM did not call save_memory, skipping")
                 return False
@@ -142,6 +158,7 @@ class MemoryStore:
                 if update != current_memory:
                     self.write_long_term(update)
 
+            # last_consolidated: 标记“已归档到哪一条”，避免重复压缩
             session.last_consolidated = 0 if archive_all else len(session.messages) - keep_count
             logger.info("Memory consolidation done: {} messages, last_consolidated={}", len(session.messages), session.last_consolidated)
             return True
